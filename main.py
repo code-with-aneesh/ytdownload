@@ -29,21 +29,29 @@ from PyQt6.QtWidgets import (
 
 def clean_music_filenames(filename):
     """Clean music filenames by removing common fluff from YouTube downloads."""
+    # Normalize weird Unicode separators to standard hyphen spacing.
+    filename = filename.replace('｜', ' - ').replace('|', ' - ')
+    filename = filename.replace('：', ' - ').replace(':', ' - ')
+
     # 1. Bracketed Fluff
     bracket_fluff = r'(?i)[\[\(]\s*(?:offi?cial|audio|video|visualizer|lyrics?|m[_\/⧸]v|sub|youtube\s*edit\s*ver\.?)\s*[\]\)]'
     cleaned = re.sub(bracket_fluff, '', filename)
-    
+
     # 2. Phrase Fluff
     phrase_fluff = r'(?i)\b(?:offi?cial(?:\s+(?:hd|4k|8k))?(?:\s*music)?(?:\s*(?:video|audio|visualizer))?|lyric(?:al)?(?:\s*video)?|video\s*lyrics?|music\s*video|music\s*clip|full\s+(?:song|video|audio)(?:\s+song)?|video\s+song|lyrics?|m[_\/⧸]v|youtube\s*edit\s*ver\.?)\b'
     cleaned = re.sub(phrase_fluff, '', cleaned)
-    
+
     # 3. Artifact Cleanup
-    cleaned = re.sub(r'[\[\(\{]\s*[\]\)\}]', '', cleaned)      
-    cleaned = re.sub(r'\s{2,}', ' ', cleaned)                  
-    cleaned = re.sub(r'(?:[-_｜|：:]\s*)+(?=\.)', '', cleaned)  
-    cleaned = re.sub(r'^[\s\-_｜|：:]+', '', cleaned)            
-    cleaned = re.sub(r'\s+\.', '.', cleaned)                   
-    
+    cleaned = re.sub(r'[\[\(\{]\s*[\]\)\}]', '', cleaned)
+    cleaned = re.sub(r'\s{2,}', ' ', cleaned)
+    cleaned = re.sub(r'(?:[-_｜|：:]\s*)+(?=\.)', '', cleaned)
+    cleaned = re.sub(r'^[\s\-_｜|：:]+', '', cleaned)
+    cleaned = re.sub(r'\s+\.', '.', cleaned)
+
+    # 4. Final sweep for hanging hyphens caused by the new replacements.
+    cleaned = re.sub(r'\s*-\s*-\s*', ' - ', cleaned)
+    cleaned = re.sub(r'\s*-\s*(?=\.)', '', cleaned)
+
     return cleaned.strip()
 
 
@@ -107,7 +115,7 @@ class DownloadWorker(QObject):
     critical_error = pyqtSignal(str)
 
     # Configuration constants
-    MAX_WORKERS = 4  # Parallel downloads (3-5 recommended)
+    MAX_WORKERS = 5  # Parallel downloads (3-5 recommended)
     CONCURRENT_FRAGMENTS = 8  # Fragment download parallelism
     FILENAME_MAX_LENGTH = 30
     FILENAME_TRUNCATE_AT = 27
@@ -223,6 +231,8 @@ class DownloadWorker(QObject):
             self.critical_error.emit(f"Critical Error: {exc}")
 
     def download_single(self, url: str):
+        is_music_url = "music.youtube.com" in url.lower()
+
         def progress_hook(data):
             if self.cancel_event.is_set():
                 raise Exception("Download cancelled by user")
@@ -248,7 +258,10 @@ class DownloadWorker(QObject):
                     print(f"Progress Error: {exc}")
 
             elif status == "finished":
-                format_str = "Native audio" if self.output_format == "mp3" else "video"
+                if is_music_url:
+                    format_str = "M4A audio"
+                else:
+                    format_str = "Native audio" if self.output_format == "mp3" else "video"
                 self.status_changed.emit(f"Download finished ({format_str}).")
                 self.progress_changed.emit(100)
 
@@ -263,7 +276,7 @@ class DownloadWorker(QObject):
             "concurrent_fragment_downloads": self.CONCURRENT_FRAGMENTS,  # Enable fast fragment downloads
         }
 
-        if self.output_format == "mp3":
+        if self.output_format == "mp3" or is_music_url:
             # Use native audio formats (faster - minimizes conversion)
             # Tries m4a first, then webm, then any audio
             options["format"] = "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best"
@@ -308,7 +321,7 @@ class YouTubeDownloaderApp(QMainWindow):
         header_row = QHBoxLayout()
         title = QLabel("YT to MP3")
         title.setObjectName("titleLabel")
-        subtitle = QLabel("Batch Audio Downloader")
+        subtitle = QLabel("Batch Audio Brownloader")
         subtitle.setObjectName("subTitleLabel")
         header_row.addWidget(title)
         header_row.addWidget(subtitle)
@@ -377,8 +390,15 @@ class YouTubeDownloaderApp(QMainWindow):
         self.cancel_btn.setEnabled(False)
         self.cancel_btn.clicked.connect(self.cancel_download)
 
+        # --- NEW PICARD BUTTON ---
+        self.picard_btn = QPushButton("🎧 OPEN IN PICARD")
+        self.picard_btn.setObjectName("secondaryButton")
+        self.picard_btn.clicked.connect(self.open_in_picard)
+        # -------------------------
+
         actions.addWidget(self.download_btn)
         actions.addWidget(self.cancel_btn)
+        actions.addWidget(self.picard_btn) # Added to layout
         main_layout.addLayout(actions)
 
         footer = QLabel("Powered by yt-dlp")
@@ -526,6 +546,29 @@ class YouTubeDownloaderApp(QMainWindow):
             self.cancel_event.set()
             self.status_label.setText("Cancelling after current download...")
             self.cancel_btn.setEnabled(False)
+
+    def open_in_picard(self):
+        """Launches MusicBrainz Picard and opens the current download directory."""
+        download_folder = self.folder_entry.text()
+        
+        if not os.path.exists(download_folder):
+            QMessageBox.warning(self, "Folder Error", "The download directory does not exist.")
+            return
+
+        try:
+            # subprocess.Popen launches the app in the background without freezing your UI
+            # We pass the download_folder so Picard opens it automatically
+            subprocess.Popen(["picard", download_folder])
+            self.status_label.setText("Launched MusicBrainz Picard...")
+        except FileNotFoundError:
+            # If Picard isn't installed or isn't in the system PATH
+            QMessageBox.warning(
+                self, 
+                "Picard Not Found", 
+                "MusicBrainz Picard is not installed.\n\nPlease install it using:\nsudo dnf install picard"
+            )
+        except Exception as e:
+            QMessageBox.critical(self, "Launch Error", f"Could not launch Picard: {e}")
 
     def start_download_thread(self):
         if self.is_downloading:
