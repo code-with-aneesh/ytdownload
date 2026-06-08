@@ -2,6 +2,7 @@ import os
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from itertools import islice
 from typing import List
 
 import yt_dlp
@@ -55,6 +56,60 @@ def clean_downloaded_files(folder_path, downloaded_files):
                     print(f"Error renaming {filename}: {e}")
     
     return renamed_files
+
+
+def remove_empty_files(folder_path, candidate_files):
+    """Remove zero-byte files from the current batch to avoid empty placeholders."""
+    if not os.path.exists(folder_path) or not candidate_files:
+        return []
+
+    removed = []
+    seen = set()
+    for filename in candidate_files:
+        if filename in seen:
+            continue
+        seen.add(filename)
+
+        filepath = os.path.join(folder_path, filename)
+        if not os.path.isfile(filepath):
+            continue
+
+        try:
+            if os.path.getsize(filepath) == 0:
+                os.remove(filepath)
+                removed.append(filename)
+        except OSError:
+            continue
+
+    return removed
+
+
+def remove_partial_download_artifacts(folder_path):
+    """Remove yt-dlp temporary files left behind by interrupted downloads."""
+    if not os.path.isdir(folder_path):
+        return []
+
+    removed = []
+    for filename in os.listdir(folder_path):
+        filepath = os.path.join(folder_path, filename)
+        if not os.path.isfile(filepath):
+            continue
+
+        is_temp = (
+            filename.endswith(".part")
+            or filename.endswith(".ytdl")
+            or ".part-Frag" in filename
+        )
+        if not is_temp:
+            continue
+
+        try:
+            os.remove(filepath)
+            removed.append(filename)
+        except OSError:
+            continue
+
+    return removed
 
 
 def write_playlist_m3u(folder_path, playlist_name, playlist_files):
@@ -156,21 +211,28 @@ class DownloadWorker(QObject):
         playlist_to_files = {}
 
         try:
-            with ThreadPoolExecutor(max_workers=self.MAX_WORKERS) as executor:
-                future_to_index = {
-                    executor.submit(self.download_single, url): (index, url)
-                    for index, url in enumerate(self.urls, 1)
-                }
+            indexed_urls = list(enumerate(self.urls, 1))
+            indexed_iter = iter(indexed_urls)
 
-                for future in as_completed(future_to_index):
+            with ThreadPoolExecutor(max_workers=self.MAX_WORKERS) as executor:
+                future_to_index = {}
+
+                for index, url in islice(indexed_iter, self.MAX_WORKERS):
+                    future_to_index[executor.submit(self.download_single, url)] = (index, url)
+
+                while future_to_index:
                     if self.cancel_event.is_set():
-                        executor.shutdown(wait=False)
+                        for pending in future_to_index:
+                            pending.cancel()
+                        executor.shutdown(wait=False, cancel_futures=True)
                         self.status_changed.emit("Batch cancelled by user.")
                         break
 
-                    index, url = future_to_index[future]
+                    done_future = next(as_completed(future_to_index))
+                    index, url = future_to_index.pop(done_future)
+
                     try:
-                        downloaded_files, playlist_name = future.result()
+                        downloaded_files, playlist_name = done_future.result()
                         if downloaded_files:
                             batch_downloaded_files.extend(downloaded_files)
                             if playlist_name:
@@ -180,7 +242,24 @@ class DownloadWorker(QObject):
                         print(f"Error on {url}: {exc}")
                         errors.append(f"Item {index}: {str(exc)[:100]}")
 
+                    if not self.cancel_event.is_set():
+                        next_item = next(indexed_iter, None)
+                        if next_item is not None:
+                            next_index, next_url = next_item
+                            future_to_index[executor.submit(self.download_single, next_url)] = (next_index, next_url)
+
             self.status_changed.emit("Cleaning up filenames...")
+            removed_empty = remove_empty_files(self.folder, batch_downloaded_files)
+            if removed_empty:
+                self.status_changed.emit(f"Removed {len(removed_empty)} empty file(s).")
+                removed_set = set(removed_empty)
+                batch_downloaded_files = [name for name in batch_downloaded_files if name not in removed_set]
+
+            if self.cancel_event.is_set():
+                removed_partial = remove_partial_download_artifacts(self.folder)
+                if removed_partial:
+                    self.status_changed.emit(f"Removed {len(removed_partial)} partial file(s).")
+
             renamed = clean_downloaded_files(self.folder, batch_downloaded_files)
             if renamed:
                 self.status_changed.emit(f"Cleaned {len(renamed)} filename(s).")
